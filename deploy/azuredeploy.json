@@ -1,0 +1,349 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "description": "Deploys an Azure Automation Account (System-Assigned Managed Identity) and optional Azure Key Vault (or binds to an existing Key Vault) for automated Entra ID BPRT rotation with EntraBPRT.",
+    "authors": "J. Ammann & A. Tuor",
+    "license": "AGPL-3.0-or-later",
+    "aiLabel": "0rwx.com AI:W"
+  },
+  "parameters": {
+    "location": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]",
+      "metadata": {
+        "description": "Azure region for newly created resources."
+      }
+    },
+    "automationAccountName": {
+      "type": "string",
+      "defaultValue": "[format('aa-entrabprt-{0}', uniqueString(resourceGroup().id))]",
+      "minLength": 6,
+      "maxLength": 50,
+      "metadata": {
+        "description": "Name of the Azure Automation Account to create."
+      }
+    },
+    "useExistingKeyVault": {
+      "type": "bool",
+      "defaultValue": false,
+      "metadata": {
+        "description": "Set to true to reuse an existing Azure Key Vault instead of creating a new one."
+      }
+    },
+    "keyVaultName": {
+      "type": "string",
+      "defaultValue": "[format('kv-bprt-{0}', take(uniqueString(resourceGroup().id), 10))]",
+      "minLength": 3,
+      "maxLength": 24,
+      "metadata": {
+        "description": "Name of the Azure Key Vault (new or existing, 3-24 characters)."
+      }
+    },
+    "existingKeyVaultResourceGroup": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().name]",
+      "metadata": {
+        "description": "Resource group of the existing Key Vault when useExistingKeyVault is true. Defaults to the current resource group."
+      }
+    },
+    "tenantId": {
+      "type": "string",
+      "defaultValue": "[tenant().tenantId]",
+      "metadata": {
+        "description": "Entra ID tenant GUID where the BPRT will be created."
+      }
+    },
+    "bprtSecretName": {
+      "type": "string",
+      "defaultValue": "entra-bprt",
+      "metadata": {
+        "description": "Key Vault secret name where the refreshed BPRT will be stored."
+      }
+    },
+    "credentialSecretName": {
+      "type": "string",
+      "defaultValue": "entra-bprt-service-account",
+      "metadata": {
+        "description": "Key Vault secret name holding JSON {\"username\":\"...\",\"password\":\"...\"} of the dedicated BPRT service account."
+      }
+    },
+    "packageName": {
+      "type": "string",
+      "defaultValue": "EntraBPRT-Auto",
+      "metadata": {
+        "description": "Display name assigned to Entra ID package_<guid> bulk enrollment accounts."
+      }
+    },
+    "validityDays": {
+      "type": "int",
+      "defaultValue": 90,
+      "minValue": 1,
+      "maxValue": 90,
+      "metadata": {
+        "description": "Requested BPRT lifetime in days from UTC date (Entra ID hard maximum is 90)."
+      }
+    },
+    "renewBeforeDays": {
+      "type": "int",
+      "defaultValue": 14,
+      "minValue": 0,
+      "maxValue": 89,
+      "metadata": {
+        "description": "Rotate the BPRT when the existing Key Vault secret has this many days or fewer remaining."
+      }
+    },
+    "installModuleFromGallery": {
+      "type": "bool",
+      "defaultValue": true,
+      "metadata": {
+        "description": "Install the EntraBPRT PowerShell 7.2 module automatically from the PowerShell Gallery."
+      }
+    },
+    "modulePackageUri": {
+      "type": "string",
+      "defaultValue": "https://www.powershellgallery.com/api/v2/package/EntraBPRT",
+      "metadata": {
+        "description": "PowerShell Gallery package URI for EntraBPRT."
+      }
+    },
+    "runbookContentUri": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Optional HTTPS URI to deploy/runbooks/Sync-EntraBPRT.ps1 to automatically import, publish, and link the weekly schedule."
+      }
+    },
+    "scheduleStartTime": {
+      "type": "string",
+      "defaultValue": "[dateTimeAdd(utcNow('u'), 'PT1H')]",
+      "metadata": {
+        "description": "UTC start time for the weekly sync schedule (must be at least 5 minutes in the future)."
+      }
+    },
+    "tags": {
+      "type": "object",
+      "defaultValue": {
+        "ManagedBy": "EntraBPRT"
+      },
+      "metadata": {
+        "description": "Resource tags applied to newly created resources."
+      }
+    }
+  },
+  "variables": {
+    "targetKeyVaultResourceGroup": "[if(and(parameters('useExistingKeyVault'), not(empty(parameters('existingKeyVaultResourceGroup')))), parameters('existingKeyVaultResourceGroup'), resourceGroup().name)]",
+    "runbookName": "Sync-EntraBPRT",
+    "scheduleName": "Weekly-EntraBPRT-Sync",
+    "keyVaultSecretsOfficerRoleId": "b86a8fe4-44ce-4948-aee5-eccb2c155cd7"
+  },
+  "resources": [
+    {
+      "condition": "[not(parameters('useExistingKeyVault'))]",
+      "type": "Microsoft.KeyVault/vaults",
+      "apiVersion": "2023-07-01",
+      "name": "[parameters('keyVaultName')]",
+      "location": "[parameters('location')]",
+      "tags": "[parameters('tags')]",
+      "properties": {
+        "tenantId": "[subscription().tenantId]",
+        "sku": {
+          "family": "A",
+          "name": "standard"
+        },
+        "enableRbacAuthorization": true,
+        "enableSoftDelete": true,
+        "softDeleteRetentionInDays": 90,
+        "publicNetworkAccess": "Enabled"
+      }
+    },
+    {
+      "type": "Microsoft.Automation/automationAccounts",
+      "apiVersion": "2023-11-01",
+      "name": "[parameters('automationAccountName')]",
+      "location": "[parameters('location')]",
+      "tags": "[parameters('tags')]",
+      "identity": {
+        "type": "SystemAssigned"
+      },
+      "properties": {
+        "sku": {
+          "name": "Basic"
+        },
+        "publicNetworkAccess": true
+      }
+    },
+    {
+      "type": "Microsoft.Resources/deployments",
+      "apiVersion": "2022-09-01",
+      "name": "[format('kv-rbac-{0}', uniqueString(resourceId('Microsoft.Automation/automationAccounts', parameters('automationAccountName')), parameters('keyVaultName')))]",
+      "resourceGroup": "[variables('targetKeyVaultResourceGroup')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.KeyVault/vaults', parameters('keyVaultName'))]",
+        "[resourceId('Microsoft.Automation/automationAccounts', parameters('automationAccountName'))]"
+      ],
+      "properties": {
+        "expressionEvaluationOptions": {
+          "scope": "inner"
+        },
+        "mode": "Incremental",
+        "parameters": {
+          "keyVaultName": {
+            "value": "[parameters('keyVaultName')]"
+          },
+          "principalId": {
+            "value": "[reference(resourceId('Microsoft.Automation/automationAccounts', parameters('automationAccountName')), '2023-11-01', 'Full').identity.principalId]"
+          },
+          "roleDefinitionGuid": {
+            "value": "[variables('keyVaultSecretsOfficerRoleId')]"
+          }
+        },
+        "template": {
+          "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+          "contentVersion": "1.0.0.0",
+          "parameters": {
+            "keyVaultName": {
+              "type": "string"
+            },
+            "principalId": {
+              "type": "string"
+            },
+            "roleDefinitionGuid": {
+              "type": "string"
+            }
+          },
+          "resources": [
+            {
+              "type": "Microsoft.Authorization/roleAssignments",
+              "apiVersion": "2022-04-01",
+              "scope": "[format('Microsoft.KeyVault/vaults/{0}', parameters('keyVaultName'))]",
+              "name": "[guid(resourceId('Microsoft.KeyVault/vaults', parameters('keyVaultName')), parameters('principalId'), parameters('roleDefinitionGuid'))]",
+              "properties": {
+                "roleDefinitionId": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', parameters('roleDefinitionGuid'))]",
+                "principalId": "[parameters('principalId')]",
+                "principalType": "ServicePrincipal"
+              }
+            }
+          ],
+          "outputs": {
+            "keyVaultUri": {
+              "type": "string",
+              "value": "[reference(resourceId('Microsoft.KeyVault/vaults', parameters('keyVaultName')), '2023-07-01').vaultUri]"
+            }
+          }
+        }
+      }
+    },
+    {
+      "condition": "[parameters('installModuleFromGallery')]",
+      "type": "Microsoft.Automation/automationAccounts/powershell72Modules",
+      "apiVersion": "2023-11-01",
+      "name": "[format('{0}/EntraBPRT', parameters('automationAccountName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Automation/automationAccounts', parameters('automationAccountName'))]"
+      ],
+      "properties": {
+        "contentLink": {
+          "uri": "[parameters('modulePackageUri')]"
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Automation/automationAccounts/runbooks",
+      "apiVersion": "2023-11-01",
+      "name": "[format('{0}/{1}', parameters('automationAccountName'), variables('runbookName'))]",
+      "location": "[parameters('location')]",
+      "tags": "[parameters('tags')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Automation/automationAccounts', parameters('automationAccountName'))]"
+      ],
+      "properties": {
+        "runbookType": "PowerShell72",
+        "logProgress": true,
+        "logVerbose": false,
+        "description": "Refreshes the Entra ID Bulk Enrollment Token (BPRT) and stores it in Azure Key Vault using Managed Identity.",
+        "publishContentLink": "[if(empty(parameters('runbookContentUri')), null(), createObject('uri', parameters('runbookContentUri')))]"
+      }
+    },
+    {
+      "type": "Microsoft.Automation/automationAccounts/schedules",
+      "apiVersion": "2023-11-01",
+      "name": "[format('{0}/{1}', parameters('automationAccountName'), variables('scheduleName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Automation/automationAccounts', parameters('automationAccountName'))]"
+      ],
+      "properties": {
+        "description": "Runs Sync-EntraBPRT weekly; rotation occurs automatically when <= renewBeforeDays remain.",
+        "startTime": "[parameters('scheduleStartTime')]",
+        "frequency": "Week",
+        "interval": 1,
+        "timeZone": "UTC"
+      }
+    },
+    {
+      "condition": "[not(empty(parameters('runbookContentUri')))]",
+      "type": "Microsoft.Automation/automationAccounts/jobSchedules",
+      "apiVersion": "2023-11-01",
+      "name": "[format('{0}/{1}', parameters('automationAccountName'), guid(resourceId('Microsoft.Automation/automationAccounts', parameters('automationAccountName')), variables('runbookName'), variables('scheduleName')))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Automation/automationAccounts/runbooks', parameters('automationAccountName'), variables('runbookName'))]",
+        "[resourceId('Microsoft.Automation/automationAccounts/schedules', parameters('automationAccountName'), variables('scheduleName'))]"
+      ],
+      "properties": {
+        "runbook": {
+          "name": "[variables('runbookName')]"
+        },
+        "schedule": {
+          "name": "[variables('scheduleName')]"
+        },
+        "parameters": {
+          "TenantId": "[parameters('tenantId')]",
+          "VaultName": "[parameters('keyVaultName')]",
+          "SecretName": "[parameters('bprtSecretName')]",
+          "CredentialSecretName": "[parameters('credentialSecretName')]",
+          "PackageName": "[parameters('packageName')]",
+          "ValidityDays": "[string(parameters('validityDays'))]",
+          "RenewBeforeDays": "[string(parameters('renewBeforeDays'))]"
+        }
+      }
+    }
+  ],
+  "outputs": {
+    "automationAccountName": {
+      "type": "string",
+      "value": "[parameters('automationAccountName')]"
+    },
+    "automationPrincipalId": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.Automation/automationAccounts', parameters('automationAccountName')), '2023-11-01', 'Full').identity.principalId]"
+    },
+    "keyVaultName": {
+      "type": "string",
+      "value": "[parameters('keyVaultName')]"
+    },
+    "keyVaultResourceGroup": {
+      "type": "string",
+      "value": "[variables('targetKeyVaultResourceGroup')]"
+    },
+    "keyVaultUri": {
+      "type": "string",
+      "value": "[reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', subscription().subscriptionId, variables('targetKeyVaultResourceGroup')), 'Microsoft.Resources/deployments', format('kv-rbac-{0}', uniqueString(resourceId('Microsoft.Automation/automationAccounts', parameters('automationAccountName')), parameters('keyVaultName')))), '2022-09-01').outputs.keyVaultUri.value]"
+    },
+    "runbookName": {
+      "type": "string",
+      "value": "[variables('runbookName')]"
+    },
+    "scheduleName": {
+      "type": "string",
+      "value": "[variables('scheduleName')]"
+    },
+    "bprtSecretName": {
+      "type": "string",
+      "value": "[parameters('bprtSecretName')]"
+    },
+    "credentialSecretName": {
+      "type": "string",
+      "value": "[parameters('credentialSecretName')]"
+    }
+  }
+}

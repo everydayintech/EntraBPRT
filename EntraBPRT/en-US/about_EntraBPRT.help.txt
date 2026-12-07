@@ -1,0 +1,187 @@
+TOPIC
+    about_EntraBPRT
+
+SHORT DESCRIPTION
+    Zero-dependency PowerShell module for creating Microsoft Entra ID Bulk
+    Enrollment Tokens (BPRT) and automating their rotation into Azure Key Vault
+    from an Azure Automation Account using Managed Identity.
+
+LONG DESCRIPTION
+    EntraBPRT provides a concise, idiomatic PowerShell API for Entra ID's
+    Device Registration Service (DRS) bulk enrollment endpoints
+    (/webapp/bulkaadjtoken/begin and /webapp/bulkaadjtoken/poll) using pure
+    Invoke-RestMethod calls (no Az.*, Microsoft.Graph, MSAL, or AADInternals
+    dependencies).
+
+    Exported cmdlets:
+      - Get-EntraDrsToken               Acquires a DRS access token (ROPC or
+                                        Device Code flow).
+      - New-EntraBulkToken              Mints a Bulk Enrollment Token (BPRT).
+      - Get-EntraKeyVaultSecret         Reads a Key Vault secret via Managed
+                                        Identity or bearer token.
+      - Set-EntraKeyVaultSecret         Writes a Key Vault secret with expiry
+                                        and metadata tags.
+      - Sync-EntraBulkTokenToKeyVault   Turnkey Automation Account runbook
+                                        cmdlet that rotates the BPRT only when
+                                        approaching expiry.
+
+QUICK START
+    Interactive / pipeline usage (cloud-only password account):
+
+        $cred = Get-Credential
+        $bprt = Get-EntraDrsToken -Tenant 'contoso.onmicrosoft.com' -Credential $cred |
+                New-EntraBulkToken -Name 'Autopilot-Prod'
+        $bprt | Select-Object Username, PackageId, ExpiresUtc
+
+    Azure Automation Account (PowerShell 7.2 runbook with Managed Identity):
+
+        Import-Module EntraBPRT
+        Sync-EntraBulkTokenToKeyVault `
+            -TenantId '00000000-0000-0000-0000-000000000000' `
+            -VaultName 'kv-entrabprt-prod'
+
+VERIFIED ENTRA ID FINDINGS
+    The following constraints were empirically verified against live Microsoft
+    Entra ID DRS endpoints and are enforced automatically by EntraBPRT:
+
+    1. MAXIMUM LIFETIME IS 90 DAYS FROM UTC DATE (NOT 180 DAYS)
+       Older documentation and Windows Configuration Designer references claim
+       up to 180 days. Live binary search against /webapp/bulkaadjtoken/begin
+       confirmed that the hard server-side ceiling is exactly 90 days from the
+       current UTC date. Requesting +91 days or more returns:
+           AADSTS901142: Bad request - requested token lifetime exceeds allowed limit.
+
+       Timezone trap:
+       In UTC+ timezones (for example CET/CEST), computing (Get-Date).AddDays(90)
+       between 00:00 and 00:59 local time yields UTC+91 days and fails with
+       AADSTS901142. EntraBPRT always computes default and maximum expiration
+       from [DateTime]::UtcNow.Date.AddDays(90) and caps larger values with a
+       warning (or throws when -StrictExpiry is set).
+
+    2. FIDO2 / PASSKEY / PASSWORDLESS / TAP TOKENS FAIL WITH AADSTS135010
+       When the caller's DRS access token contains fido, ngcmfa, or tap in the
+       JWT amr claim (even alongside pwd and mfa, e.g. amr=[pwd,fido,mfa]),
+       /webapp/bulkaadjtoken/poll fails with:
+           AADSTS240004: Authorization code not received from authorize endpoint call.
+           Error: AADSTS135010: UserPrincipal doesn't have the key ID configured.
+
+       This happens across both Azure AD PowerShell (1b730954-...) and WCD
+       (de0853a1-...) client IDs. Authenticating with a cloud-native password
+       account via ROPC (amr=[pwd]) succeeds immediately on the first poll.
+       New-EntraBulkToken inspects the JWT before calling /begin and warns if
+       fido, ngcmfa, or tap is present.
+
+    3. WHY MANAGED IDENTITY ALONE CANNOT CALL /webapp/bulkaadjtoken
+       Entra's /webapp/bulkaadjtoken endpoints require a user sign-in context
+       (upn claim + eligible directory role). App-only Managed Identity tokens
+       have no upn claim and are rejected.
+
+       Recommended Azure Automation architecture:
+         - The Automation Account uses its Managed Identity (zero stored Azure
+           secrets) to authenticate to Azure Key Vault (Key Vault Secrets Officer).
+         - Key Vault holds the credentials of a dedicated, tightly scoped,
+           cloud-only BPRT service account (secret: entra-bprt-service-account).
+         - Sync-EntraBulkTokenToKeyVault reads the credential via Managed
+           Identity, acquires a DRS token via ROPC, mints a 90-day BPRT, and
+           writes it back to Key Vault (secret: entra-bprt) with attributes.exp
+           and package metadata tags. The raw BPRT is never printed to job logs.
+
+    4. BACKEND BEHAVIOR, SESSION AFFINITY, AND RETRY RULES
+       - GET /poll (not POST /begin) triggers creation of the temporary user
+         package_<PackageId>@<domain> in Entra ID (Add user + Update
+         PasswordProfile by Azure ESTS Service).
+       - POST /begin sets gateway/ESTS affinity cookies (esctx, fpc,
+         x-ms-gateway-slice, stsservicecookie). EntraBPRT preserves them via
+         -WebSession and URL-encodes flowToken on /poll.
+       - Never re-poll a finalized CompleteError flowToken and never reuse a
+         PackageId after package_<pid> was created: Entra ID returns
+         AADSTS90202 (server_error). On retryable failures, New-EntraBulkToken
+         generates a fresh PackageId GUID unless -PackageId was explicitly
+         pinned.
+
+TENANT PREREQUISITES
+    Verify these Entra ID prerequisites before running EntraBPRT:
+
+    1. REQUIRED FIRST-PARTY SERVICE PRINCIPALS
+       Both service principals must exist and be enabled in the tenant:
+         - AADJ CSP:                   b90d5b8f-5503-4153-b545-b31cecfaece2
+         - Microsoft.Azure.SyncFabric: 00000014-0000-0000-c000-000000000000
+
+       If missing, create them via Microsoft Graph:
+         New-MgServicePrincipal -AppId 'b90d5b8f-5503-4153-b545-b31cecfaece2'
+         New-MgServicePrincipal -AppId '00000014-0000-0000-c000-000000000000'
+
+    2. DEVICE REGISTRATION POLICY — ALLOWED TO JOIN
+       In Entra admin center -> Devices -> Device settings ->
+       "Users may join devices to Microsoft Entra":
+         - Either set to "All", OR
+         - Include BOTH the BPRT service account AND a dynamic security group
+           matching bulk enrollment accounts:
+               (user.userPrincipalName -startsWith "package_")
+
+       Without the dynamic group, Entra creates package_<pid>@<domain> but
+       blocks or fails bulk device join for those accounts.
+
+    3. DEVICE REGISTRATION POLICY — REQUIRE MFA TO REGISTER OR JOIN DEVICES
+       For unattended ROPC token acquisition (Azure Automation), the tenant
+       setting "Require Multifactor Authentication to register or join devices
+       with Microsoft Entra" (deviceRegistrationPolicy.multiFactorAuthConfiguration)
+       must be set to "notRequired" (No). That legacy toggle has no per-user
+       exclusions and causes DRS (01cb2876-7ebd-4aa4-9cc9-d28bd4d359a9) to
+       reject ROPC with AADSTS50079.
+
+       Instead, enforce MFA for all human users via Conditional Access
+       ("Register or join devices" user action) and exclude only the dedicated
+       BPRT service account and the dynamic package_* group.
+
+    4. DEDICATED CLOUD-ONLY BPRT SERVICE ACCOUNT
+       - Cloud-native user (not synced from AD), strong random password,
+         password expiration disabled or managed via rotation.
+       - Least-privilege directory role: Cloud Device Administrator or Intune
+         Administrator (Global Administrator and Windows 365 Administrator also
+         work, but prefer least privilege).
+       - Excluded from MFA / Legacy Auth block Conditional Access policies for
+         the DRS resource (or restricted by named location / Azure egress).
+
+COMMON ERROR CODES
+    AADSTS901142  Requested expiry exceeds Entra ID's 90-day UTC limit.
+    AADSTS240004  Internal authorize code failure during /poll; usually paired
+                  with AADSTS135010 when the caller signed in with FIDO2 /
+                  Passkey / TAP.
+    AADSTS135010  UserPrincipal doesn't have the key ID configured (FIDO2 /
+                  passwordless token rejected by /webapp/bulkaadjtoken).
+    AADSTS90202   Server error from reusing an existing PackageId or re-polling
+                  a finalized error flowToken. Use a fresh PackageId GUID.
+    AADSTS650051  Required service principal (e.g. AADJ CSP) is missing from
+                  the tenant.
+    AADSTS50079   MFA required on DRS — disable legacy tenant-wide device join
+                  MFA toggle and enforce MFA via Conditional Access with an
+                  exclusion for the BPRT service account.
+    AADSTS90092   Caller lacks an eligible directory role (Cloud Device Admin /
+                  Intune Admin) or is blocked by device join settings.
+
+AZURE AUTOMATION & KEY VAULT SETUP
+    Deployment templates (Bicep and compiled ARM JSON) are shipped in the
+    project repository under deploy/ and support both:
+      - Creating a new RBAC-enabled Azure Key Vault (useExistingKeyVault=false)
+      - Reusing an existing Azure Key Vault (useExistingKeyVault=true)
+
+    The template provisions an Automation Account with System-Assigned Managed
+    Identity, grants it Key Vault Secrets Officer on the target vault, installs
+    the EntraBPRT PowerShell 7.2 module, and schedules weekly execution of
+    Sync-EntraBulkTokenToKeyVault (with RenewBeforeDays = 14, rotating around
+    day 76 of 90).
+
+AI DISCLOSURE & LICENSE
+    AI Usage Label : 0rwx.com AI:W (https://0rwx.com) — AI collaborated in
+                     writing code and documentation under human direction.
+    Authors        : J. Ammann & A. Tuor
+    License        : GNU Affero General Public License v3.0 or later
+                     (AGPL-3.0-or-later). See LICENSE in the module folder.
+
+SEE ALSO
+    Get-Help Get-EntraDrsToken -Full
+    Get-Help New-EntraBulkToken -Full
+    Get-Help Get-EntraKeyVaultSecret -Full
+    Get-Help Set-EntraKeyVaultSecret -Full
+    Get-Help Sync-EntraBulkTokenToKeyVault -Full

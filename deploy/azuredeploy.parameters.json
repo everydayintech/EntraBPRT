@@ -1,0 +1,39 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "automationAccountName": {
+      "value": "aa-entrabprt-prod"
+    },
+    "useExistingKeyVault": {
+      "value": false
+    },
+    "keyVaultName": {
+      "value": "kv-entrabprt-prod01"
+    },
+    "existingKeyVaultResourceGroup": {
+      "value": ""
+    },
+    "bprtSecretName": {
+      "value": "entra-bprt"
+    },
+    "credentialSecretName": {
+      "value": "entra-bprt-service-account"
+    },
+    "packageName": {
+      "value": "EntraBPRT-Auto"
+    },
+    "validityDays": {
+      "value": 90
+    },
+    "renewBeforeDays": {
+      "value": 14
+    },
+    "installModuleFromGallery": {
+      "value": true
+    },
+    "runbookContentUri": {
+      "value": ""
+    }
+  }
+}
