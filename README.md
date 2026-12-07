@@ -21,7 +21,7 @@
 
 ## Installation
 
-Once published to the PowerShell Gallery:
+Via the PowerShell Gallery:
 
 ```powershell
 Install-Module -Name EntraBPRT -Scope CurrentUser
