@@ -1,0 +1,7 @@
+dist/
+*.nupkg
+*.zip
+*-BPRT.json
+.DS_Store
+Thumbs.db
+SESSION.md

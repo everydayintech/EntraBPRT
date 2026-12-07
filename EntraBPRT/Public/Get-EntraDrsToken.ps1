@@ -40,7 +40,7 @@ function Get-EntraDrsToken {
 
     .EXAMPLE
         $cred = Get-Credential
-        Get-EntraDrsToken -Tenant 'contoso.onmicrosoft.com' -Credential $cred | New-EntraBulkToken -Name 'Autopilot-Prod'
+        Get-EntraDrsToken -Tenant 'contoso.onmicrosoft.com' -Credential $cred | New-EntraBulkToken -Name 'BPRT-Prod'
 
     .EXAMPLE
         $token = Get-EntraDrsToken -Tenant '2fbe9794-e7c6-4289-a08c-81efc9e244cc' -UseDeviceCode

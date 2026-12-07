@@ -121,7 +121,7 @@ Get-Help Sync-EntraBulkTokenToKeyVault -Full
 
 ---
 
-## Testing & Publishing to PowerShell Gallery
+## Testing, Packaging & Publishing to PowerShell Gallery
 
 Run the zero-dependency validation and unit test suite:
 
@@ -129,11 +129,18 @@ Run the zero-dependency validation and unit test suite:
 pwsh -NoProfile -File ./tests/EntraBPRT.Tests.ps1
 ```
 
-Publish to the PowerShell Gallery:
+Package locally (runs manifest validation, unit tests, and outputs `dist/nupkg/EntraBPRT.<version>.nupkg` + Azure Automation `dist/EntraBPRT-<version>.zip`):
 
 ```powershell
-Test-ModuleManifest -Path ./EntraBPRT/EntraBPRT.psd1
-Publish-Module -Path ./EntraBPRT -NuGetApiKey $env:PSGALLERY_API_KEY -Repository PSGallery
+./scripts/Publish-EntraBPRT.ps1 -PackageOnly
+```
+
+Dry-run and publish to the PowerShell Gallery (`Publish-PSResource` on PowerShell 7 with automatic `Publish-Module` fallback):
+
+```powershell
+$env:PSGALLERY_API_KEY = '<your-psgallery-api-key>'
+./scripts/Publish-EntraBPRT.ps1 -WhatIf
+./scripts/Publish-EntraBPRT.ps1
 ```
 
 ---
