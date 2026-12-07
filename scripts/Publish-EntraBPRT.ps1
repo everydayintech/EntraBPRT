@@ -10,7 +10,9 @@
     Performs an end-to-end release pipeline for EntraBPRT:
       1. Validates EntraBPRT/EntraBPRT.psd1 with Test-ModuleManifest and verifies every FileList entry.
       2. Runs tests/EntraBPRT.Tests.ps1 (unless -SkipTests is specified).
-      3. Stages only the manifest-declared module files into dist/staging/EntraBPRT/ (avoiding stray files).
+      3. Stages only the manifest-declared module files into dist/staging/EntraBPRT/ (avoiding stray files)
+         and stamps the latest git commit hash (40-char SHA, with -dirty when uncommitted changes exist)
+         into the staged EntraBPRT.psd1 (PrivateData.CommitHash and PrivateData.PSData.ReleaseNotes).
       4. Builds release artifacts in dist/:
            - EntraBPRT.<version>.nupkg  (PowerShell Gallery NuGet package, via PSResourceGet)
            - EntraBPRT-<version>.zip    (Azure Automation manual upload archive)
@@ -91,6 +93,163 @@ $testsPath = Join-Path -Path $repoRoot -ChildPath 'tests/EntraBPRT.Tests.ps1'
 
 if ([string]::IsNullOrWhiteSpace($OutputPath)) {
     $OutputPath = Join-Path -Path $repoRoot -ChildPath 'dist'
+}
+
+function Get-GitCommitHash {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)]
+        [string]$RepoRoot
+    )
+
+    if ($null -eq (Get-Command -Name 'git' -ErrorAction SilentlyContinue)) {
+        return $null
+    }
+
+    $sha = (& git -C $RepoRoot rev-parse --verify HEAD 2>$null | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($sha)) {
+        return $null
+    }
+
+    $status = & git -C $RepoRoot status --porcelain 2>$null
+    if ($LASTEXITCODE -eq 0 -and @($status | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count -gt 0) {
+        return "$sha-dirty"
+    }
+
+    return $sha
+}
+
+function Set-StagedManifestCommitHash {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$ManifestPath,
+
+        [Parameter(Mandatory)]
+        [string]$CommitHash
+    )
+
+    $content = [System.IO.File]::ReadAllText($ManifestPath)
+    $newline = if ($content.Contains("`r`n")) { "`r`n" } else { "`n" }
+
+    $tokens = $null
+    $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($ManifestPath, [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors.Count -gt 0) {
+        throw "Failed to parse staged manifest '$ManifestPath': $($parseErrors[0].Message)"
+    }
+
+    $rootHash = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.HashtableAst] }, $true)
+    if ($null -eq $rootHash) {
+        throw "No root hashtable found in staged manifest '$ManifestPath'."
+    }
+
+    $findPair = {
+        param([System.Management.Automation.Language.HashtableAst]$Table, [string]$KeyName)
+        foreach ($pair in $Table.KeyValuePairs) {
+            $k = $pair.Item1
+            $text = if ($k -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+                $k.Value
+            }
+            else {
+                $k.Extent.Text.Trim("'", '"')
+            }
+            if ($text -eq $KeyName) { return $pair }
+        }
+        return $null
+    }
+
+    $getHashFromValue = {
+        param($ValueAst)
+        $ValueAst.Find({ param($node) $node -is [System.Management.Automation.Language.HashtableAst] }, $false)
+    }
+
+    $privateDataPair = & $findPair $rootHash 'PrivateData'
+    if ($null -eq $privateDataPair) {
+        throw "Staged manifest '$ManifestPath' is missing PrivateData."
+    }
+    $privateDataHash = & $getHashFromValue $privateDataPair.Item2
+    if ($null -eq $privateDataHash) {
+        throw "PrivateData in staged manifest '$ManifestPath' is not a hashtable."
+    }
+
+    $edits = [System.Collections.Generic.List[pscustomobject]]::new()
+    $escapedCommit = $CommitHash.Replace("'", "''")
+
+    # 1. Stamp PrivateData.CommitHash
+    $existingCommitPair = & $findPair $privateDataHash 'CommitHash'
+    if ($null -ne $existingCommitPair) {
+        $edits.Add([pscustomobject]@{
+            Start       = $existingCommitPair.Item2.Extent.StartOffset
+            Length      = $existingCommitPair.Item2.Extent.EndOffset - $existingCommitPair.Item2.Extent.StartOffset
+            Replacement = "'$escapedCommit'"
+        })
+    }
+    else {
+        $insertPos = $privateDataHash.Extent.StartOffset + 2 # right after '@{'
+        $edits.Add([pscustomobject]@{
+            Start       = $insertPos
+            Length      = 0
+            Replacement = "${newline}        CommitHash = '$escapedCommit'"
+        })
+    }
+
+    # 2. Append Commit line to PrivateData.PSData.ReleaseNotes
+    $psDataPair = & $findPair $privateDataHash 'PSData'
+    if ($null -ne $psDataPair) {
+        $psDataHash = & $getHashFromValue $psDataPair.Item2
+        if ($null -ne $psDataHash) {
+            $releaseNotesPair = & $findPair $psDataHash 'ReleaseNotes'
+            if ($null -ne $releaseNotesPair) {
+                $rnExtent = $releaseNotesPair.Item2.Extent
+                $rnText = $rnExtent.Text
+                $commitLine = "Commit: $CommitHash"
+
+                if ($rnText.EndsWith("'@") -or $rnText.EndsWith('"@')) {
+                    $closingTag = $rnText.Substring($rnText.Length - 2)
+                    $body = $rnText.Substring(0, $rnText.Length - 2).TrimEnd("`r", "`n")
+                    $newRn = "$body$newline$commitLine$newline$closingTag"
+                }
+                elseif ($rnText.StartsWith("'") -and $rnText.EndsWith("'")) {
+                    $inner = $rnText.Substring(1, $rnText.Length - 2)
+                    $sep = if ([string]::IsNullOrWhiteSpace($inner)) { '' } else { $newline }
+                    $newRn = "'$inner$sep$($commitLine.Replace("'", "''"))'"
+                }
+                elseif ($rnText.StartsWith('"') -and $rnText.EndsWith('"')) {
+                    $inner = $rnText.Substring(1, $rnText.Length - 2)
+                    $sep = if ([string]::IsNullOrWhiteSpace($inner)) { '' } else { $newline }
+                    $newRn = "`"$inner$sep$commitLine`""
+                }
+                else {
+                    $newRn = $rnText
+                }
+
+                $edits.Add([pscustomobject]@{
+                    Start       = $rnExtent.StartOffset
+                    Length      = $rnExtent.EndOffset - $rnExtent.StartOffset
+                    Replacement = $newRn
+                })
+            }
+            else {
+                $insertPos = $psDataHash.Extent.StartOffset + 2 # right after '@{'
+                $edits.Add([pscustomobject]@{
+                    Start       = $insertPos
+                    Length      = 0
+                    Replacement = "${newline}            ReleaseNotes = 'Commit: $escapedCommit'"
+                })
+            }
+        }
+    }
+
+    # Apply edits from highest offset to lowest so earlier offsets remain valid
+    $updated = $content
+    foreach ($edit in ($edits | Sort-Object -Property Start -Descending)) {
+        $updated = $updated.Remove($edit.Start, $edit.Length).Insert($edit.Start, $edit.Replacement)
+    }
+
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    [System.IO.File]::WriteAllText($ManifestPath, $updated, $utf8NoBom)
 }
 
 # ------------------------------------------------------------------------------
@@ -182,8 +341,19 @@ foreach ($relPath in $normalizedDeclared) {
     Copy-Item -LiteralPath $src -Destination $dst -Force -WhatIf:$false -Confirm:$false
 }
 
+# Stamp latest git commit hash into the staged manifest (never mutating the source manifest)
+$stagedManifestPath = Join-Path -Path $stagedModuleDir -ChildPath "$moduleName.psd1"
+$commitHash = Get-GitCommitHash -RepoRoot $repoRoot
+if ($commitHash) {
+    Set-StagedManifestCommitHash -ManifestPath $stagedManifestPath -CommitHash $commitHash
+    Write-Host "    Commit: $commitHash"
+}
+else {
+    Write-Warning 'Unable to determine git commit hash (git unavailable or not a git repository); leaving staged manifest unstamped.'
+}
+
 # Validate the staged copy itself
-[void](Test-ModuleManifest -Path (Join-Path -Path $stagedModuleDir -ChildPath "$moduleName.psd1") -ErrorAction Stop)
+[void](Test-ModuleManifest -Path $stagedManifestPath -ErrorAction Stop)
 
 # Create Azure Automation-ready ZIP archive (contains EntraBPRT/<files>)
 $prevProgress = $ProgressPreference
@@ -246,6 +416,7 @@ if ($PackageOnly) {
         Status      = 'Packaged'
         ModuleName  = $moduleName
         Version     = $moduleVersion
+        CommitHash  = $commitHash
         StagedPath  = $stagedModuleDir
         ZipPath     = $zipPath
         NupkgPath   = $builtNupkg
@@ -270,6 +441,7 @@ if (-not $PSCmdlet.ShouldProcess($publishTarget, 'Publish module to PowerShell r
         Status      = 'WhatIfSkipped'
         ModuleName  = $moduleName
         Version     = $moduleVersion
+        CommitHash  = $commitHash
         StagedPath  = $stagedModuleDir
         ZipPath     = $zipPath
         NupkgPath   = $builtNupkg
@@ -303,6 +475,7 @@ Write-Host "`nPublished $moduleName v$moduleVersion to '$Repository' via $publis
     Status      = 'Published'
     ModuleName  = $moduleName
     Version     = $moduleVersion
+    CommitHash  = $commitHash
     StagedPath  = $stagedModuleDir
     ZipPath     = $zipPath
     NupkgPath   = $builtNupkg

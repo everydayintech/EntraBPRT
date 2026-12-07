@@ -600,6 +600,74 @@ Test-Case 'Sync-EntraBulkTokenToKeyVault supports SplitCredentialSecrets and -Fo
     Assert-True $ctx.Stored 'Secret written to KV'
 }
 
+Test-Case 'Publish-EntraBPRT.ps1 stamps git commit hash into staged manifest, ZIP, and NUPKG' {
+    $publishScript = Join-Path -Path $repoRoot -ChildPath 'scripts/Publish-EntraBPRT.ps1'
+    $tmpOut = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ("EntraBPRT_PkgTest_" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+
+    $expectedSha = (& git -C $repoRoot rev-parse --verify HEAD 2>$null | Out-String).Trim()
+    Assert-True ($expectedSha -match '^[0-9a-f]{40}$') 'HEAD is a 40-char git SHA'
+    $isDirty = @(& git -C $repoRoot status --porcelain 2>$null | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count -gt 0
+    $expectedCommit = if ($isDirty) { "$expectedSha-dirty" } else { $expectedSha }
+
+    try {
+        $result = & $publishScript -PackageOnly -SkipTests -OutputPath $tmpOut
+        Assert-Equal 'Packaged' $result.Status 'PackageOnly status'
+        Assert-Equal $expectedCommit $result.CommitHash 'ReleaseResult CommitHash'
+
+        # Source manifest remains untouched
+        $srcData = Import-PowerShellDataFile -Path $moduleManifest
+        Assert-True (-not $srcData.PrivateData.ContainsKey('CommitHash')) 'Source manifest does not contain CommitHash'
+
+        # Staged manifest carries PrivateData.CommitHash and ReleaseNotes Commit line
+        $stagedManifest = Join-Path -Path $result.StagedPath -ChildPath 'EntraBPRT.psd1'
+        $stagedInfo = Test-ModuleManifest -Path $stagedManifest -ErrorAction Stop
+        Assert-Equal $expectedCommit $stagedInfo.PrivateData.CommitHash 'Staged manifest PrivateData.CommitHash'
+        Assert-True ($stagedInfo.PrivateData.PSData.ReleaseNotes -match [regex]::Escape("Commit: $expectedCommit")) 'Staged ReleaseNotes contains Commit line'
+
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+        # Verify ZIP contains stamped manifest
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($result.ZipPath)
+        try {
+            $psdEntry = $zip.Entries | Where-Object { $_.FullName -replace '\\', '/' -eq 'EntraBPRT/EntraBPRT.psd1' } | Select-Object -First 1
+            Assert-True ($null -ne $psdEntry) 'ZIP contains EntraBPRT/EntraBPRT.psd1'
+            $reader = [System.IO.StreamReader]::new($psdEntry.Open())
+            try { $zipPsdContent = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            Assert-True ($zipPsdContent -match [regex]::Escape("CommitHash = '$expectedCommit'")) 'ZIP manifest contains CommitHash'
+            Assert-True ($zipPsdContent -match [regex]::Escape("Commit: $expectedCommit")) 'ZIP manifest ReleaseNotes contains Commit line'
+        }
+        finally {
+            $zip.Dispose()
+        }
+
+        # Verify NUPKG contains stamped manifest and nuspec releaseNotes (when PSResourceGet is available)
+        if ($result.NupkgPath -and (Test-Path -LiteralPath $result.NupkgPath)) {
+            $nupkg = [System.IO.Compression.ZipFile]::OpenRead($result.NupkgPath)
+            try {
+                $nupkgPsd = $nupkg.Entries | Where-Object { $_.FullName -replace '\\', '/' -eq 'EntraBPRT.psd1' } | Select-Object -First 1
+                Assert-True ($null -ne $nupkgPsd) 'NUPKG contains EntraBPRT.psd1'
+                $r1 = [System.IO.StreamReader]::new($nupkgPsd.Open())
+                try { $nupkgPsdContent = $r1.ReadToEnd() } finally { $r1.Dispose() }
+                Assert-True ($nupkgPsdContent -match [regex]::Escape("CommitHash = '$expectedCommit'")) 'NUPKG manifest contains CommitHash'
+
+                $nuspec = $nupkg.Entries | Where-Object { $_.FullName -like '*.nuspec' } | Select-Object -First 1
+                Assert-True ($null -ne $nuspec) 'NUPKG contains .nuspec'
+                $r2 = [System.IO.StreamReader]::new($nuspec.Open())
+                try { $nuspecContent = $r2.ReadToEnd() } finally { $r2.Dispose() }
+                Assert-True ($nuspecContent -match [regex]::Escape("Commit: $expectedCommit")) 'NUPKG .nuspec releaseNotes contains Commit line'
+            }
+            finally {
+                $nupkg.Dispose()
+            }
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $tmpOut) {
+            Remove-Item -LiteralPath $tmpOut -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 Write-Host "`nSummary: $($script:Passed) passed, $($script:Failed) failed." -ForegroundColor Cyan
 if ($script:Failed -gt 0) {
     foreach ($f in $script:Failures) { Write-Host "  FAILURE: $f" -ForegroundColor Red }
